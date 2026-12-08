@@ -13,6 +13,7 @@ let refTimer = null;
 let mdFilter = { q: '', realm: '', cap: '', effort: '', promo: '', sort: 'default' };
 let mdAll = [], mdProbes = {}, mdProbeOf = () => undefined;
 let mdLocks = [], mdRecent = [];
+let mdRequest = 0, mdEmpty = '';
 let reqFilter = { q: '', outcome: '' };
 let reqEntries = [];
 let usDim = 'account', usCreditDim = 'account', usSort = 'total';
@@ -51,7 +52,7 @@ async function api(path, opts = {}) {
   const r = await fetch('/panel/api/' + path, Object.assign({}, opts, { headers: h }));
   if (r.status === 401) { openKey(); throw new Error('密钥无效或未填写'); }
   const d = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
+  if (!r.ok) throw Object.assign(new Error(d.error || ('HTTP ' + r.status)), { payload: d });
   return d;
 }
 function toast(msg, cls) {
@@ -356,7 +357,7 @@ function go(v) {
   document.querySelectorAll('.view').forEach(s => s.hidden = s.id !== 'view-' + v);
   document.querySelectorAll('.nav a').forEach(a => a.classList.toggle('on', a.dataset.view === v));
   $('ttl').textContent = TITLES[v];
-  if (v === 'models' && !$('mdBody').children.length) loadModels();
+  if (v === 'models' && !mdAll.length) loadModels();
   if (v === 'config') loadConfig();
   if (v === 'logs') loadLogs();
   if (v === 'usage') loadUsage();
@@ -624,6 +625,7 @@ function outCell(m, pr) {
    WorkBuddy 客户端显示的正是生效价。有折扣：生效价大字 + 标签 + 划线牌价，
    悬停带时段说明；无 factor 只有标签（错峰类）：牌价 + 标签。 */
 function rateCell(m) {
+  if (m.catalog_stale) return '<span class="tag mute" title="历史目录不提供当前积分倍率">价格未核实</span>';
   const tip = m.promo_note ? ' title="' + esc(m.promo_note) + '"' : '';
   if (m.promo_factor != null && m.promo_credits) {
     const base = m.credits ? ' <s style="color:var(--ink-3);font-size:11.5px">' + esc(m.credits) + '</s>' : '';
@@ -637,39 +639,49 @@ function rateCell(m) {
   return m.credits ? esc(m.credits) : '—';
 }
 
+function mdCatalogNote(catalog) {
+  return Object.entries(catalog || {}).map(([realm, info]) => {
+    const label = realm === 'cn' ? '国内' : '国际';
+    const last = info.last_read_at ? '（' + new Date(info.last_read_at).toLocaleString('zh-CN', {hour12: false}) + '）' : '';
+    if (info.state === 'stale') return label + '：刷新失败，显示历史目录' + last + '，价格未核实';
+    if (info.state === 'upstream_unavailable') return label + '：上游未返回可用目录';
+    if (info.state === 'no_account') return label + '：暂无可用账号';
+    if (info.state === 'ok') return label + '：目录读取成功' + last;
+    return '';
+  }).filter(Boolean).join(' · ');
+}
+
 async function loadModels() {
-  const tb = $('mdBody');
-  tb.innerHTML = '<tr><td colspan="7"><div class="empty">正在向上游查询…</div></td></tr>';
+  const request = ++mdRequest;
+  mdEmpty = '正在查询模型目录…';
+  $('mdNote').textContent = mdEmpty;
+  if (!mdAll.length) renderModels();
   try {
-    // 探测、模型锁与最近请求都是本地可选增强：任一失败不影响模型目录本身。
-    // 可用性标签不额外发推理请求，只用模型锁和最近真实请求结果合成。
+    // 探测、模型锁与最近请求都是本地可选增强；不额外发推理请求。
     const [d, pr, st, rm] = await Promise.all([
       api('models'),
       api('model_probes').catch(() => ({})),
       api('status').catch(() => ({})),
       api('request_metrics').catch(() => ({})),
     ]);
+    if (request !== mdRequest) return;
     mdAll = d.models || [];
     mdProbes = pr.probes || {};
     mdLocks = Array.isArray(st.model_locks) ? st.model_locks : [];
     mdRecent = Array.isArray(rm.recent) ? rm.recent : [];
-    if (!mdAll.length) {
-      tb.innerHTML = '<tr><td colspan="7"><div class="empty">上游未返回模型</div></td></tr>';
-      $('mdCount').textContent = '';
-      $('mdNote').textContent = '上游未返回模型';
-      return;
-    }
-    // 探测键带域前缀（cn:glm-5.2），模型表显示裸名，按「精确命中或 :后缀」关联。
     const probeKeys = Object.keys(mdProbes);
     mdProbeOf = id => mdProbes[id] || mdProbes[probeKeys.find(k => k.endsWith(':' + id))];
     const hit = mdAll.filter(m => mdProbeOf(m.id)).length;
-    $('mdNote').textContent = mdAll.length + ' 个模型 · 已刷新降级缓存' + (hit ? ' · ' + hit + ' 个有实测上限' : '');
-    renderModels();
+    mdEmpty = mdAll.length ? '' : '上游未返回模型';
+    $('mdNote').textContent = mdCatalogNote(d.catalog) || (mdAll.length ? mdAll.length + ' 个模型' : mdEmpty);
+    if (hit) $('mdNote').textContent += ' · ' + hit + ' 个有实测上限';
   } catch (e) {
+    if (request !== mdRequest) return;
     mdAll = [];
-    tb.innerHTML = '<tr><td colspan="7"><div class="empty">' + esc(e.message) + '</div></td></tr>';
-    $('mdCount').textContent = '';
+    mdEmpty = e.message;
+    $('mdNote').textContent = mdCatalogNote(e.payload?.catalog) || mdEmpty;
   }
+  renderModels();
 }
 
 /* ── 模型筛选（按条件查询）───────────────────────────────────────────
@@ -679,6 +691,7 @@ async function loadModels() {
 // mdRateValue 当前生效的积分倍率数值：优先促销价（限时免费 = 0），无倍率记为
 // Infinity 排到最后（排序时"没有价格"不该冒充最便宜）。
 function mdRateValue(m) {
+  if (m.catalog_stale) return Infinity;
   const raw = (m.promo_credits != null && m.promo_credits !== '') ? m.promo_credits : m.credits;
   const n = parseFloat(String(raw == null ? '' : raw).replace(/[^\d.]/g, ''));
   return Number.isFinite(n) ? n : Infinity;
@@ -710,6 +723,7 @@ function mdMatch(m, f) {
   } else if (f.effort && !(m.supported_efforts || []).includes(f.effort)) {
     return false;
   }
+  if (f.promo && m.catalog_stale) return false;
   const factor = m.promo_factor == null ? null : Number(m.promo_factor);
   if (f.promo === 'promo' && factor == null && !m.promo_label) return false;
   if (f.promo === 'free' && !(factor === 0)) return false;
@@ -733,6 +747,7 @@ function mdSortList(list, f) {
 // 只返回有真实本地证据的状态；目录中存在但从未请求过的模型标为“待验证”，
 // 避免把“上游列出了模型”误当成“当前账号有权限”。
 function mdAvailabilityOf(m, locks, recent) {
+  if (m?.catalog_stale) return { key: 'stale', label: '历史条目', cls: 'mute', tip: '上游刷新失败，不代表当前可调用' };
   const id = String((m && m.id) || '');
   if (!id.startsWith('global:')) return null;
   locks = Array.isArray(locks) ? locks : mdLocks;
@@ -816,7 +831,7 @@ function renderModels() {
   const tb = $('mdBody');
   const list = mdSortList(mdAll.filter(m => mdMatch(m)));
   if (!list.length) {
-    tb.innerHTML = '<tr><td colspan="7"><div class="empty">没有符合当前筛选条件的模型</div></td></tr>';
+    tb.innerHTML = '<tr><td colspan="7"><div class="empty">' + esc(!mdAll.length && mdEmpty ? mdEmpty : '没有符合当前筛选条件的模型') + '</div></td></tr>';
   } else {
     tb.innerHTML = list.map(m => mdRowHtml(m, mdProbeOf(m.id))).join('');
   }
