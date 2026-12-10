@@ -732,7 +732,7 @@ http://127.0.0.1:7863/panel/
 | **任务中心** | 成长任务队列：一键扫描全部账号待办 → 按账号排队执行（账号内串行，账号间可选并发 1-3），进度实时更新；另含开学季券码查询。详见 [任务中心](#-任务中心面板新视图) |
 | **模型与档位** | 实时查询上游：每模型的积分倍率（含限时免费 / 夜间折扣等**生效价**与划线牌价）、默认思考档、支持的档位（含「off（可关）」）、上下文长度与最大输出；存在探测数据时最大输出列显示**实测上限与钳制告警**（见「探测模型真实输出上限」）。支持**按条件查询**：关键词（ID / 名称 / 描述 / 厂商 / 标签，空格分词 AND）、域（CN / Global）、能力（工具 / 视觉 / 思考 / 默认）、思考档位、价格（折扣 / 限时免费 / 打折），以及按倍率 / 上下文 / 最大输出 / ID 排序 |
 | **配置** | 在线编辑 config.json：服务（监听地址 / API 密钥 / 单账号明细条数）、定时任务（签到 / 保活 / 旅行 / 活跃 / 成长任务五类时点与开关 + 余额刷新间隔）、账号池与流量治理、上游与高级（超时 / 出站 UA / 提示词模式 / 指纹脱敏 / 粘性路由）、日志（调用来源记录开关） |
-| **运行日志** | **请求记录表**（时间 / 结果 / 模型 / 账号 / **来源 IP** / **User-Agent** / 耗时 / Token / 积分 / 请求 ID），支持按 IP·UA·模型·账号·请求 ID 与结果筛选、读取条数、时间范围；下方 **运行日志** 按「任务 / 对话 / 系统」分频道，可开关自动滚动；新增 **积分历史**（每次真实查到余额与上次比对，变动即留痕） |
+| **运行日志** | **请求记录表**（时间 / 结果 / **失败原因码** / 模型 / 账号 / **来源 IP** / **User-Agent** / 耗时 / Token / 积分 / 请求 ID），支持按 IP·UA·模型·账号·请求 ID·结果·**原因码**筛选、读取条数、时间范围；下方 **运行日志** 按「任务 / 对话 / 系统」分频道，可开关自动滚动；新增 **积分历史**（每次真实查到余额与上次比对，变动即留痕） |
 
 模型目录按国内、国际分别显示读取状态。上游刷新失败时，面板可显示同一账号最近 24 小时内读到的目录快照，并标记历史条目和读取时间；历史快照不显示积分倍率或优惠，不代表模型当前可调用。快照只存于面板进程，不影响公开模型列表、模型隐藏设置或账号调度。
 
@@ -763,6 +763,49 @@ http://127.0.0.1:7863/panel/
 
 来源信息比 token 计数敏感（IP 属个人信息），因此由 `logging.request_client_info` 控制，**缺省开启、热生效、面板「配置 → 日志」可关**；关闭后归档与面板都不再出现来源字段（老归档里没有该字段的条目显示 `—`）。
 
+### 失败原因码（脱敏短码）
+
+请求归档除了 `outcome` / `status`，还为**失败请求**记一个原因码（`reason`）。动机是一个常见的巡检困境：连续多次 503 之后，台账上只有结果与状态码，看不出是上游 `queue.full` 满载、选号耗尽、模型级阻塞，还是 DNS / 拒连 / 重置 / 超时——这几种情况的处置方向完全不同，却被同一个 503 抹平。
+
+原因码本身是**固定枚举**，绝不写上游原文：分类只按错误类型与 errno 判定，任何不是枚举值的字符串（含 `err.Error()` 里的主机名 / IP / token / 账号 uid）都会被收敛成 `unknown`。
+
+但**原因码脱敏不等于整份归档脱敏**：归档条目仍带调用来源 IP（`client_ip`）、账号标签（`account`）与请求标识（`request_id`）。对外分享归档前请按需裁剪这些字段，或关闭 `logging.request_client_info` 后只保留不含来源的条目。
+
+| 原因码 | 含义 | 典型触发 |
+|---|---|---|
+| `upstream_busy` | 上游渠道级容量满载 | 429 + 6021 `queue.full.title`（不罚号、不轮换） |
+| `upstream_timeout` | 上游超时 / 停滞 | `ResponseHeaderTimeout`、显式 deadline、空闲看门狗掐流 |
+| `upstream_auth` | 上游鉴权 / 凭据失效 | 401、12153 session dead、11140 / 14017、refresh 失败 |
+| `upstream_rate_limited` | 上游软限流 | 429 软限流（账号级冷却） |
+| `upstream_credit` | 余额 / 积分不足 | 402 或余额不足文案（长冷却） |
+| `upstream_error` | 其余上游返回的错误 | 5xx / 4xx 未细分、11-128 通道校验失败 |
+| `upstream_parse` | 上游流解析失败 / 空流 | 聚合失败、200 但 0 有效帧 |
+| `no_healthy_account` | 没有可用账号 | 选号为空且非模型级阻塞（冷却 / 在途占满 / 积分保底） |
+| `model_blocked` | 模型级冷却 | 11102 / 11158 / 6004 让所有号对该模型避让 |
+| `model_hidden` | 模型被网关隐藏 | `models.hidden` 黑名单点名调用 |
+| `transport_dns` | 域名解析失败 | `net.DNSError`（含 `IsNotFound`） |
+| `transport_refused` | 连接被拒 | `ECONNREFUSED` |
+| `transport_reset` | 连接被重置 / 管道断开 | `ECONNRESET`、`EPIPE`、`ECONNABORTED` |
+| `transport_tls` | TLS 握手 / 证书校验失败 | `tls.RecordHeaderError`、`tls.AlertError`、x509 校验错误 |
+| `transport_other` | 其余网络层故障 | 认不出的传输层错误（兜底，不落原文） |
+| `client_auth` | 网关侧鉴权失败 | API key 缺失 / 错误（401 `invalid_api_key`） |
+| `client_canceled` | 客户端断连 | 请求 ctx 取消、SSE 写回失败 |
+| `bad_params` | 请求体不合法 | 11101 `Unmarshal chat params failed` 等 |
+| `prompt_too_long` | 上下文超限 | 11115 `prompt is too long` |
+| `image_invalid` | 图片格式 / 数据无效 | 图片请求被上游拒绝 |
+| `content_blocked` | 内容防火墙拦截 | 上游审核命中 |
+| `waf_blocked` | WAF 拦截 | 403 非业务信封体（账号或 IP 级） |
+| `unknown` | 未分类 | 失败但无法归类（显式兜底，**不留空、不猜具体原因**） |
+
+口径说明：
+
+- **成功请求不写 `reason`**（`omitempty`，JSONL 里不出现该字段），成功路径行为不变；`reason` 只出现在失败请求上。
+- 归档**只增字段不改老字段语义**：老归档读得到，缺 `reason` 的条目在面板显示 `—`，也不会被 `reason` 筛选误命中。
+- 口径优先级：**模型级阻塞 > 最后一次上游 / 传输层错误 > 没有可用账号 > 客户端断连**。绝大多数情况与响应体 `error.code` 一一对应；「轮转耗尽」（每个号都失败过、池子最终选不出号）时响应体仍是粗粒度的 `no_healthy_account`，台账则记最后一次真实成因（如 `upstream_credit`）——「号都欠费了」与「号都被占满了」的区别正在这里。
+- 进程内指标 `/panel/api/request_metrics` 多一个 `failures_by_reason`（失败按原因码计数，进程重启清零；长期趋势看 JSONL 归档）。
+- 面板「运行日志 → 请求记录」新增**原因**列与**原因筛选**下拉；接口侧等价于 `GET /panel/api/request_logs?reason=upstream_busy`（精确匹配，大小写不敏感）。
+- 搜索端点（`/v1/search/messages`）与 chat 共用同一套原因码口径，台账里两类流量可直接对比。
+
 **配置热生效**：保存配置后，`api_key`、`cooldown.soft_rate`、`features.sanitize_blacklist_fingerprints`、
 `models.hidden`、`logging.request_client_info`、`pool.*`（熔断/在途/权重）、`schedule.*`（时点/开关/余额刷新间隔）**立即生效，无需重启**；
 涉及进程装配期依赖的字段（`listen`、`auth_dir`、`state_file`、`upstream.*`、`upstash.*`、`session_sticky.ttl`）
@@ -775,7 +818,7 @@ http://127.0.0.1:7863/panel/
 
 | 分组 | 端点 |
 |---|---|
-| 只读 | `GET overview` · `GET usage`（`hours` 或 `from`/`to`）· `GET packages` · `GET models` · `GET model_probes` · `GET logs` · `GET request_metrics` · `GET request_logs`（`limit` / `outcome` / `account` / `model` / `client_ip` / `user_agent` / `from` / `to`）· `GET config` · `GET tasks/queue` · `GET school/vouchers` |
+| 只读 | `GET overview` · `GET usage`（`hours` 或 `from`/`to`）· `GET packages` · `GET models` · `GET model_probes` · `GET logs` · `GET request_metrics` · `GET request_logs`（`limit` / `outcome` / `reason` / `account` / `model` / `client_ip` / `user_agent` / `from` / `to`）· `GET config` · `GET tasks/queue` · `GET school/vouchers` |
 | 账号运维 | `POST accounts/{uid}/checkin` · `balance` · `revive` · `disable` · `remove`；`POST checkin_all` · `travel_all` · `activity_all` · `keepalive_all` · `balance_all` |
 | 补偿 | `GET compensation`（逐号查补偿状态，**只读**）；`POST accounts/{uid}/compensation`（单号领）；`POST compensation_all`（全量领，返回 `summary{claimed,skipped,errored,credit}`——**先看 `errored` 再看 `claimed`**，否则会把「全部查询失败」说成「没有待领补偿」） |
 | 任务 | `GET accounts/{uid}/tasks`；`POST accounts/{uid}/tasks/accept` · `accept_all` · `claim` · `auto` · `auto_all`；`POST tasks/scan_all` · `tasks/run_queue` |
