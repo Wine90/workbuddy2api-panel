@@ -82,15 +82,22 @@ type Event struct {
 	// 上游未回该维度时两者皆零值省略；hit=0 + miss>0 即整段未命中。
 	CacheHitTokens  int64 `json:"cache_hit_tokens,omitempty"`
 	CacheMissTokens int64 `json:"cache_miss_tokens,omitempty"`
-	ClientIP         string    `json:"client_ip,omitempty"`
-	UserAgent        string    `json:"user_agent,omitempty"`
+	// Reason 失败原因的**脱敏短码**（固定枚举，见 reason.go）。只在失败请求上写，
+	// 成功请求保持空串（omitempty 不落盘）。老归档没有该字段 → 读出来是空串，
+	// 与「新归档里成功请求」等价，不改变任何既有字段语义。
+	Reason    string `json:"reason,omitempty"`
+	ClientIP  string `json:"client_ip,omitempty"`
+	UserAgent string `json:"user_agent,omitempty"`
 }
 
 // Filter 用于从归档中筛选最近记录。字符串字段一律「包含」匹配（大小写不敏感），
+// 例外是 Reason：它是固定枚举短码，按精确匹配（大小写不敏感）——「包含」会让
+// upstream_busy 与 upstream_other 这类前缀相同的码互相串味。
 // 便于面板用一段 IP 前缀或 UA 片段捞请求；From/To 是闭区间（零值 = 该侧不设界），
 // 供「今天 / 近 7 天 / 自定义区间」这类时间查询使用。
 type Filter struct {
 	Outcome   string
+	Reason    string
 	Account   string
 	Model     string
 	ClientIP  string
@@ -121,6 +128,10 @@ type Snapshot struct {
 	AvgDurationMs   float64      `json:"avg_duration_ms"`
 	Recent          []Event      `json:"recent"`
 	Archive         ArchiveStats `json:"archive"`
+	// FailuresByReason 进程内失败请求按原因码的计数（成功请求不计）。
+	// 面板 /panel/api/request_metrics 直接读它做「最近失败都是什么原因」的巡检，
+	// 不必逐条翻 JSONL。空 map 省略（无失败时响应体不多一个空对象）。
+	FailuresByReason map[string]int64 `json:"failures_by_reason,omitempty"`
 }
 
 // Recorder 并发安全的有界请求指标与归档记录器。
@@ -133,6 +144,7 @@ type Recorder struct {
 	httpSuccess int64
 	durationSum int64
 	recent      []Event
+	failReasons map[string]int64
 	archive     *archiveWriter
 }
 
@@ -174,6 +186,13 @@ func (r *Recorder) Record(e Event) {
 			e.Outcome = OutcomeHTTPError
 		}
 	}
+	// 原因码收敛到固定枚举：任何外来字符串（含上游原文）都只会落成 unknown，
+	// 归档里不会出现主机名 / IP / token / 账号 uid。
+	e.Reason = NormalizeReason(e.Reason)
+	if e.OK {
+		// 成功请求不带原因码（成功没有「失败原因」这一维度）。
+		e.Reason = ""
+	}
 	r.mu.Lock()
 	if r.inFlight > 0 {
 		r.inFlight--
@@ -184,6 +203,12 @@ func (r *Recorder) Record(e Event) {
 	}
 	if e.Status >= 200 && e.Status < 300 {
 		r.httpSuccess++
+	}
+	if !e.OK && e.Reason != "" {
+		if r.failReasons == nil {
+			r.failReasons = make(map[string]int64, 8)
+		}
+		r.failReasons[e.Reason]++
 	}
 	r.durationSum += e.DurationMs
 	r.recent = append([]Event{e}, r.recent...)
@@ -214,6 +239,12 @@ func (r *Recorder) Snapshot() Snapshot {
 		s.SuccessRate = round1(float64(r.succeeded) / float64(r.completed) * 100)
 		s.HTTPSuccessRate = round1(float64(r.httpSuccess) / float64(r.completed) * 100)
 		s.AvgDurationMs = float64(r.durationSum) / float64(r.completed)
+	}
+	if len(r.failReasons) > 0 {
+		s.FailuresByReason = make(map[string]int64, len(r.failReasons))
+		for k, v := range r.failReasons {
+			s.FailuresByReason[k] = v
+		}
 	}
 	r.mu.Unlock()
 	if r.archive != nil {
@@ -571,6 +602,11 @@ func readFile(path string, filter Filter) ([]Event, error) {
 
 func (f Filter) match(e Event) bool {
 	if f.Outcome != "" && e.Outcome != f.Outcome {
+		return false
+	}
+	// Reason 是固定枚举短码，按「精确匹配」筛（大小写不敏感，容忍手输 / 手写
+	// URL 时的写法差异）。空串 = 不筛该字段，老归档（无 reason）因此照常返回。
+	if f.Reason != "" && !strings.EqualFold(e.Reason, f.Reason) {
 		return false
 	}
 	if !containsFold(e.Account, f.Account) {

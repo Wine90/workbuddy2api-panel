@@ -44,16 +44,19 @@ func SetChatLogOutput(w io.Writer) { chatLogOut = w }
 
 // chatStat 单个 chat 请求的日志统计；handler 挂 defer，请求出口后落一行。
 type chatStat struct {
-	start            time.Time
-	model            string
-	mode             string // "stream" | "sync"
-	uid              string // 完整 uid，展示时只取前 8 位
-	nick             string // 账号昵称（随选号同步），流水行经 logfmt.Label 拼成 "昵称(uid8)"
-	ttfb             time.Duration
-	toks             int // <0 表示 usage 缺失 → 显示 "-"
-	status           int
-	requestID        string
-	outcome          string
+	start     time.Time
+	model     string
+	mode      string // "stream" | "sync"
+	uid       string // 完整 uid，展示时只取前 8 位
+	nick      string // 账号昵称（随选号同步），流水行经 logfmt.Label 拼成 "昵称(uid8)"
+	ttfb      time.Duration
+	toks      int // <0 表示 usage 缺失 → 显示 "-"
+	status    int
+	requestID string
+	outcome   string
+	// reason 失败原因的脱敏短码（reqlog 固定枚举）。只在失败分支赋值；
+	// 成功请求保持空串，出口 event() 据此不落 reason 字段。
+	reason           string
 	attempts         int
 	credit           float64
 	hasCredit        bool
@@ -379,7 +382,10 @@ type requestTrace struct {
 	// model 非 chat 路径的模型标识（搜索写 "WorkBuddy搜索工具"）。chat 路径由
 	// chatStat.model 覆盖，二者不会同时生效。
 	model string
-	stat    *chatStat
+	// reason 非 chat 路径（搜索）的失败原因短码；chat 路径由 chatStat.reason
+	// 覆盖，二者不会同时生效。
+	reason string
+	stat   *chatStat
 	// 调用来源，进入 handler 时一次性采集（见 ServeHTTP / captureClientInfo）。
 	clientIP  string
 	userAgent string
@@ -468,6 +474,7 @@ func (t *requestTrace) event(status int) reqlog.Event {
 		// chat 路径以 stat 的模型为准（覆盖 trace.model）。
 		e.Model = s.model
 		e.Outcome = s.outcome
+		e.Reason = s.reason
 		e.TTFBMs = s.ttfb.Milliseconds()
 		e.Attempts = s.attempts
 		e.PromptTokens = s.promptTokens
@@ -488,6 +495,21 @@ func (t *requestTrace) event(status int) reqlog.Event {
 		}
 	}
 	e.OK = status >= 200 && status < 300 && e.Outcome == reqlog.OutcomeSuccess
+	if e.Reason == "" {
+		// 搜索路径没有 chatStat，原因码写在 trace 上。
+		e.Reason = t.reason
+	}
+	// 收敛到固定枚举：外来字符串（含上游原文）只会落成 unknown，台账里不会出现
+	// 主机名 / IP / token / 账号 uid。
+	e.Reason = reqlog.NormalizeReason(e.Reason)
+	if e.OK {
+		// 成功请求没有「失败原因」这一维度。
+		e.Reason = ""
+	} else if e.Reason == "" {
+		// 失败但没有任何分类结果（新加的失败分支忘了赋值、或走了没覆盖的路径）：
+		// 显式落 unknown，绝不留空——空串在台账里无法与「旧归档没有该字段」区分。
+		e.Reason = reqlog.ReasonUnknown
+	}
 	return e
 }
 

@@ -1176,6 +1176,32 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
             <option value="stream_error">流错误</option>
             <option value="interrupted">中断</option>
           </select>
+          <select id="reqReason" aria-label="按失败原因筛选">
+            <option value="">全部原因</option>
+            <option value="upstream_busy">upstream_busy · 渠道满载 6021</option>
+            <option value="upstream_timeout">upstream_timeout · 上游超时</option>
+            <option value="upstream_auth">upstream_auth · 上游鉴权失效</option>
+            <option value="upstream_rate_limited">upstream_rate_limited · 上游限流</option>
+            <option value="upstream_credit">upstream_credit · 积分不足</option>
+            <option value="upstream_error">upstream_error · 其它上游错误</option>
+            <option value="upstream_parse">upstream_parse · 上游流解析失败</option>
+            <option value="no_healthy_account">no_healthy_account · 没有可用账号</option>
+            <option value="model_blocked">model_blocked · 模型级冷却</option>
+            <option value="model_hidden">model_hidden · 模型被隐藏</option>
+            <option value="transport_dns">transport_dns · 域名解析失败</option>
+            <option value="transport_refused">transport_refused · 连接被拒</option>
+            <option value="transport_reset">transport_reset · 连接被重置</option>
+            <option value="transport_tls">transport_tls · TLS 握手失败</option>
+            <option value="transport_other">transport_other · 其它网络故障</option>
+            <option value="client_auth">client_auth · 网关密钥错误</option>
+            <option value="client_canceled">client_canceled · 客户端断连</option>
+            <option value="bad_params">bad_params · 请求体不合法</option>
+            <option value="prompt_too_long">prompt_too_long · 上下文超限</option>
+            <option value="image_invalid">image_invalid · 图片无效</option>
+            <option value="content_blocked">content_blocked · 内容拦截</option>
+            <option value="waf_blocked">waf_blocked · WAF 拦截</option>
+            <option value="unknown">unknown · 未分类</option>
+          </select>
           <span class="trange" id="reqRange"></span>
           <select id="reqLimit" aria-label="读取条数">
             <option value="100" selected>最近 100 条</option>
@@ -1189,7 +1215,7 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
         <div class="tbl-wrap req-wrap">
           <table class="acc req">
             <thead><tr>
-              <th>时间</th><th>结果</th><th>模型</th><th>账号</th>
+              <th>时间</th><th>结果</th><th>原因</th><th>模型</th><th>账号</th>
               <th>来源 IP</th><th>User-Agent</th>
               <th class="num">耗时</th><th class="num">Token</th><th class="num">积分</th><th>请求 ID</th>
             </tr></thead>

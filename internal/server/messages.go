@@ -26,6 +26,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/linguo2625469/workbuddy2api-panel/internal/reqlog"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 )
 
@@ -249,28 +250,38 @@ func writeMessagesError(w http.ResponseWriter, status int, errType, msg string) 
 	})
 }
 
+// rejectBadParams 写 Anthropic 400 并在请求台账里标注原因码：这些分支都是
+// 「客户端请求本身不成立」（body 不是 JSON / 没声明 web_search / 搜不出查询词），
+// 与账号、上游无关——台账里必须能与「上游失败」区分开。
+func rejectBadParams(w http.ResponseWriter, r *http.Request, msg string) {
+	if tr := requestTraceFrom(r); tr != nil {
+		tr.reason = reqlog.ReasonBadParams
+	}
+	writeMessagesError(w, http.StatusBadRequest, "invalid_request_error", msg)
+}
+
 // messages 处理 POST /v1/search/messages（Anthropic Messages 兼容搜索端点）。
 func (h *Handler) messages(w http.ResponseWriter, r *http.Request) {
 	raw, err := io.ReadAll(io.LimitReader(r.Body, messagesBodyLimit))
 	if err != nil {
-		writeMessagesError(w, http.StatusBadRequest, "invalid_request_error", "failed to read request body")
+		rejectBadParams(w, r, "failed to read request body")
 		return
 	}
 	var req messagesRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
-		writeMessagesError(w, http.StatusBadRequest, "invalid_request_error", "request body must be a JSON object")
+		rejectBadParams(w, r, "request body must be a JSON object")
 		return
 	}
 	// 只服务搜索：没有声明 web_search 的 Messages 请求属于模型对话，不该打到本端点
 	// （打错端点时给明确错误，而不是静默把用户消息当搜索词）。
 	if !declaresWebSearch(req.Tools) {
-		writeMessagesError(w, http.StatusBadRequest, "invalid_request_error",
+		rejectBadParams(w, r,
 			"request does not declare the web_search tool; this endpoint only serves web search, not chat")
 		return
 	}
 	query := extractMessagesQuery(req.Messages)
 	if len(query) < upstream.SearchMinQueryLen {
-		writeMessagesError(w, http.StatusBadRequest, "invalid_request_error",
+		rejectBadParams(w, r,
 			fmt.Sprintf("could not read a search query from the request (need at least %d characters)", upstream.SearchMinQueryLen))
 		return
 	}
@@ -284,6 +295,10 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request) {
 			errType = "rate_limit_error"
 		} else if fail.status == http.StatusBadRequest {
 			errType = "invalid_request_error"
+		}
+		// 原因码进请求台账（搜索与 chat 同一套口径）。
+		if tr := requestTraceFrom(r); tr != nil {
+			tr.reason = fail.reason
 		}
 		msg := fail.msg
 		if fail.hint != "" {

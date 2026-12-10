@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/logfmt"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/reqlog"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/session"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 )
@@ -29,6 +30,9 @@ type searchFailure struct {
 	status int
 	msg    string
 	hint   string
+	// reason 失败原因的脱敏短码（reqlog 固定枚举），由调用方写进请求台账。
+	// 搜索与 chat 共用同一套原因码口径，台账里两种流量可直接对比。
+	reason string
 }
 
 // searchMetaFromRequest 从入站请求头提取会话头族并补全聚合主键。
@@ -141,6 +145,8 @@ func (h *Handler) runSearch(ctx context.Context, query string, maxResults int, m
 			status: http.StatusServiceUnavailable,
 			msg:    "all accounts are temporarily unavailable, please retry later",
 			hint:   hint,
+			// 搜索没有模型维度：选不到号只可能是「没有可用账号」。
+			reason: reqlog.ReasonNoHealthyAccount,
 		}
 	}
 	status := http.StatusServiceUnavailable
@@ -157,11 +163,13 @@ func (h *Handler) runSearch(ctx context.Context, query string, maxResults int, m
 			status: status,
 			msg:    ue.Msg,
 			hint:   h.hintOf(ue.Kind, ue.Msg, "", false, ue),
+			reason: reasonForUpstreamError(ue),
 		}
 	}
 	return nil, &searchFailure{
 		status: status,
 		msg:    lastErr.Error(),
 		hint:   hint,
+		reason: reasonForError(lastErr),
 	}
 }

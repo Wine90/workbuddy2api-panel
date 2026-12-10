@@ -14,7 +14,7 @@ let mdFilter = { q: '', realm: '', cap: '', effort: '', promo: '', sort: 'defaul
 let mdAll = [], mdProbes = {}, mdProbeOf = () => undefined;
 let mdLocks = [], mdRecent = [];
 let mdRequest = 0, mdEmpty = '';
-let reqFilter = { q: '', outcome: '' };
+let reqFilter = { q: '', outcome: '', reason: '' };
 let reqEntries = [];
 let usDim = 'account', usCreditDim = 'account', usSort = 'total';
 let usageData = null;
@@ -1002,13 +1002,14 @@ async function loadCreditHistory() {
   renderCreditHistory(d);
 }
 
-/* reqMatch 请求记录筛选：q 对 IP/UA/模型/账号/请求 ID 做空格分词的 AND 包含匹配，
-   outcome 精确匹配。两者都在已拉取的条目上做（最多 1000 条），不发新请求。 */
+/* reqMatch 请求记录筛选：q 对 IP/UA/模型/账号/请求 ID/原因码做空格分词的 AND 包含匹配，
+   outcome 与 reason 精确匹配。都在已拉取的条目上做（最多 1000 条），不发新请求。 */
 function reqMatch(e, f) {
   f = f || reqFilter;
   if (f.outcome && String(e && e.outcome || '') !== f.outcome) return false;
+  if (f.reason && String(e && e.reason || '') !== f.reason) return false;
   if (f.q) {
-    const text = [e && e.client_ip, e && e.user_agent, e && e.model, e && e.account, e && e.request_id]
+    const text = [e && e.client_ip, e && e.user_agent, e && e.model, e && e.account, e && e.request_id, e && e.reason]
       .filter(Boolean).join(' ').toLowerCase();
     for (const kw of f.q.toLowerCase().split(/\s+/).filter(Boolean)) {
       if (!text.includes(kw)) return false;
@@ -1024,6 +1025,15 @@ function reqOutcomeTag(e) {
     : outcome === 'interrupted' ? 'warn'
     : outcome ? 'bad' : 'mute';
   return '<span class="tag ' + cls + '">' + esc(String(e && e.status || '—') + ' ' + label) + '</span>';
+}
+
+/* reqReasonTag 失败原因短码（脱敏固定枚举，见 internal/reqlog/reason.go）。
+   老归档没有该字段 → 显示 —；成功请求也没有原因码。原因码本身是机器可读的短码，
+   原样显示便于对着日志 grep，不做中文改写（改写会与归档里的值对不上）。 */
+function reqReasonTag(e) {
+  const reason = String(e && e.reason || '');
+  if (!reason) return '<span class="muted">—</span>';
+  return '<span class="tag bad">' + esc(reason) + '</span>';
 }
 
 function reqTokenCell(e) {
@@ -1052,6 +1062,7 @@ function renderRequestTable() {
     return '<tr title="' + esc(requestLogText(e)) + '">' +
       '<td class="num">' + esc(when) + '</td>' +
       '<td>' + reqOutcomeTag(e) + '</td>' +
+      '<td>' + reqReasonTag(e) + '</td>' +
       '<td>' + esc(e && e.model || '—') + '</td>' +
       '<td>' + esc(e && e.account || '—') + '</td>' +
       '<td>' + (ip ? '<span class="clip ip" title="' + esc(ip) + '">' + esc(ip) + '</span>' : '<span class="muted">—</span>') + '</td>' +
@@ -1061,7 +1072,7 @@ function renderRequestTable() {
       '<td class="num">' + reqCreditCell(e) + '</td>' +
       '<td>' + (rid ? '<span class="clip rid" title="' + esc(rid) + '">' + esc(rid) + '</span>' : '<span class="muted">—</span>') + '</td>' +
       '</tr>';
-  }).join('') || '<tr><td colspan="10" class="empty">' +
+  }).join('') || '<tr><td colspan="11" class="empty">' +
       (reqEntries.length ? '没有符合当前筛选条件的请求记录' : '暂无请求记录') + '</td></tr>';
 
   const filtered = list.length !== reqEntries.length;
@@ -1084,6 +1095,10 @@ if ($('reqQ')) $('reqQ').oninput = () => {
 };
 if ($('reqOutcome')) $('reqOutcome').onchange = () => {
   reqFilter.outcome = $('reqOutcome').value;
+  renderRequestTable();
+};
+if ($('reqReason')) $('reqReason').onchange = () => {
+  reqFilter.reason = $('reqReason').value;
   renderRequestTable();
 };
 if ($('reqLimit')) $('reqLimit').onchange = loadLogs;
@@ -1115,6 +1130,7 @@ function requestLogText(e) {
     fmtTok(token) + ' tok',
     credit,
     cacheRateText(e && e.cache_hit_tokens, e && e.cache_miss_tokens) === '—' ? '' : '命中 ' + cacheRateText(e && e.cache_hit_tokens, e && e.cache_miss_tokens),
+    e && e.reason ? '原因 ' + e.reason : '',
     e && e.request_id || '—',
   ].filter(Boolean).join(' | ');
 }
