@@ -12,7 +12,6 @@ package server
 import (
 	"context"
 	"errors"
-	"log"
 	"net/http"
 	"strings"
 
@@ -59,6 +58,7 @@ func (h *Handler) runSearch(ctx context.Context, query string, maxResults int, m
 	var lastErr error
 	var lastStatus int
 	var lastKind upstream.ErrKind
+	refreshedAfter401 := false
 
 	for i := 0; i < h.cfg.MaxRotate; i++ {
 		acct := h.cfg.Pool.PickExcluding(tried)
@@ -77,7 +77,7 @@ func (h *Handler) runSearch(ctx context.Context, query string, maxResults int, m
 		// token 临近过期先刷新：搜索与 chat 共用同一 accessToken，把过期 token
 		// 打到搜索端点会换回 401，被 applyErrorPolicy 当账号故障处置、误伤健康号。
 		if acct.NeedsRefresh(h.cfg.RefreshSkew) {
-			if rerr := h.cfg.Upstream.RefreshToken(acct); rerr != nil {
+			if rerr := h.cfg.Upstream.RefreshTokenAndSave(acct); rerr != nil {
 				h.cfg.Pool.Release(acct.UID)
 				lastErr = rerr
 				var ue *upstream.Error
@@ -92,11 +92,6 @@ func (h *Handler) runSearch(ctx context.Context, query string, maxResults int, m
 					break
 				}
 				continue
-			}
-			if serr := acct.SaveAtomic(); serr != nil {
-				// 刷新成功但落盘失败：下次启动会拿旧 token，必须暴露。
-				log.Printf("ERR: [server] search refresh acct=%s: save auth failed: %v",
-					logfmt.Label(acct.UID, acct.Nickname), serr)
 			}
 		}
 
@@ -115,6 +110,13 @@ func (h *Handler) runSearch(ctx context.Context, query string, maxResults int, m
 		var ue *upstream.Error
 		if errors.As(serr, &ue) {
 			lastStatus, lastKind = ue.Status, ue.Kind
+			if lastStatus == http.StatusUnauthorized && !refreshedAfter401 && lastKind == upstream.ErrClient && acct.RefreshTokenValue() != "" {
+				refreshedAfter401 = true
+				if rerr := h.cfg.Upstream.RefreshTokenAndSave(acct); rerr == nil {
+					delete(tried, acct.UID)
+					continue
+				}
+			}
 			// 与 chat 复用同一错误策略：余额不足/限流/WAF/账号故障各自冷却或熔断，
 			// model 传空——搜索没有模型维度，不写模型级冷却。
 			h.applyErrorPolicy(acct.UID, ue.Kind, ue.Msg, "", ue)

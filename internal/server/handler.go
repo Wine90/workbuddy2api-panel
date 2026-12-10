@@ -802,6 +802,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		chatMeta.ConversationRequestID = session.TurnRequestID("")
 	}
 	chatMeta.TraceID = r.Header.Get("X-Trace-ID")
+	refreshedAfter401 := false
 
 	for i := 0; i < h.cfg.MaxRotate; i++ {
 		// 选号：粘性号优先（PickByUIDForModel 已校验该模型可用性 + 在途未满），否则普通轮换。
@@ -872,7 +873,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 		// token 临近过期 → 先 refresh（失败冷却换号）
 		if acct.NeedsRefresh(h.cfg.RefreshSkew) {
-			if err := h.cfg.Upstream.RefreshToken(acct); err != nil {
+			if err := h.cfg.Upstream.RefreshTokenAndSave(acct); err != nil {
 				lastErr = err
 				var ue *upstream.Error
 				if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead {
@@ -885,10 +886,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					break // ctx 取消：终止轮转（refresh 失败换号退避）
 				}
 				continue
-			}
-			if err := acct.SaveAtomic(); err != nil {
-				// 刷新成功但落盘失败：下次启动会用旧 token，必须暴露
-				log.Printf("ERR: [server] chat refresh acct=%s: save auth failed: %v", logfmt.Label(acct.UID, acct.Nickname), err)
 			}
 		}
 
@@ -937,6 +934,19 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if status >= 400 {
+			// 上游可能比本地 expiresAt 更早撤销 access token；仅对普通 401
+			// 做一次 refresh+重试，12153 session dead 不重复消费 refresh 链。
+			if status == http.StatusUnauthorized && !refreshedAfter401 && uerr != nil &&
+				uerr.Kind == upstream.ErrClient && acct.RefreshTokenValue() != "" {
+				refreshedAfter401 = true
+				if err := h.cfg.Upstream.RefreshTokenAndSave(acct); err == nil {
+					delete(tried, acct.UID)
+					releaseHeld()
+					continue
+				} else {
+					log.Printf("WARN: [server] chat 401 refresh acct=%s: %v", logfmt.Label(acct.UID, acct.Nickname), err)
+				}
+			}
 			recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)
 			st.status = status
 			var kind upstream.ErrKind

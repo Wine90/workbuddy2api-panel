@@ -4,7 +4,6 @@ package main
 
 import (
 	"fmt"
-	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -60,7 +59,7 @@ func main() {
 
 		// refresh 过期 token
 		if a.NeedsRefresh(2 * 3600) {
-			if err := up.RefreshToken(a); err != nil {
+			if err := up.RefreshTokenAndSave(a); err != nil {
 				if ue, ok := err.(*upstream.Error); ok && ue.Kind == upstream.ErrSessionDead {
 					r.status = "AUTH_INVALID"
 				} else {
@@ -70,10 +69,6 @@ func main() {
 				rows = append(rows, r)
 				failN++
 				continue
-			}
-			// refresh 后写回文件（权限问题已修复）；落盘失败必须暴露，否则重启回旧 token
-			if err := a.SaveAtomic(); err != nil {
-				log.Printf("signin %s save: %v", a.UID, err)
 			}
 		}
 

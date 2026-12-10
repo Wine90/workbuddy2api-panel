@@ -1059,6 +1059,18 @@ func (c *Client) RefreshToken(a *auth.Auth) error {
 	return err
 }
 
+// RefreshTokenAndSave 刷新并持久化同一份账号凭据，避免调用方只更新内存。
+func (c *Client) RefreshTokenAndSave(a *auth.Auth) error {
+	if err := c.RefreshToken(a); err != nil {
+		return err
+	}
+	// 内存中的测试/临时账号没有持久化目标，保持 RefreshToken 的原有语义。
+	if a.FilePath == "" {
+		return nil
+	}
+	return a.SaveAtomic()
+}
+
 // refreshFlight 是同一账号一次 refresh 的单飞票据：done 关闭即结果就绪。
 type refreshFlight struct {
 	done chan struct{}
