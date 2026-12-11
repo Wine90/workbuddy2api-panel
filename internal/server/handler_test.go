@@ -1032,33 +1032,50 @@ func TestModelsDynamic(t *testing.T) {
 	}
 
 	// 断言字段映射：maxInputTokens → context_length，maxOutputTokens → max_output_tokens
+	//
+	// 注意：/v1/models 的 id 带域前缀（cn:），switch 必须按带前缀的真实 id 匹配，
+	// 否则 case 永不命中、内部断言全部空转（本用例曾因裸 id 匹配而静默通过）。
+	// 档位字段名同样必须用 /v1/models 的真实契约 reasoning_supported_efforts /
+	// reasoning_default_effort（面板 /panel/api/models 才是 supported_efforts /
+	// default_effort，两者语义相同、命名不同，不可混用）。
+	seen := map[string]bool{}
 	for _, m := range data {
 		mm := m.(map[string]any)
 		switch mm["id"] {
-		case "dyn-model-a":
+		case "cn:dyn-model-a":
+			seen["cn:dyn-model-a"] = true
 			if mm["context_length"].(float64) != 65536 {
 				t.Errorf("dyn-model-a context_length=%v want 65536", mm["context_length"])
 			}
 			if mm["max_output_tokens"].(float64) != 8192 {
 				t.Errorf("dyn-model-a max_output_tokens=%v want 8192", mm["max_output_tokens"])
 			}
-			// reasoning 档位透出：supported_efforts + default_effort
-			efforts, _ := mm["supported_efforts"].([]any)
+			// reasoning 档位透出：reasoning_supported_efforts + reasoning_default_effort
+			efforts, _ := mm["reasoning_supported_efforts"].([]any)
 			if len(efforts) != 3 || efforts[0] != "low" {
-				t.Errorf("dyn-model-a supported_efforts=%v", mm["supported_efforts"])
+				t.Errorf("dyn-model-a reasoning_supported_efforts=%v", mm["reasoning_supported_efforts"])
 			}
-			if mm["default_effort"] != "medium" {
-				t.Errorf("dyn-model-a default_effort=%v want medium", mm["default_effort"])
+			if mm["reasoning_default_effort"] != "medium" {
+				t.Errorf("dyn-model-a reasoning_default_effort=%v want medium", mm["reasoning_default_effort"])
 			}
-		case "dyn-model-b":
-			// 上游未返回 reasoning → 两个档位字段都省略（客户端按自身默认）
+			// 面板端命名不应出现在 /v1/models 输出里（两个端点命名不同）。
 			if _, has := mm["supported_efforts"]; has {
-				t.Errorf("dyn-model-b supported_efforts should be omitted, got %v", mm["supported_efforts"])
+				t.Errorf("/v1/models must not use panel key supported_efforts, got %v", mm["supported_efforts"])
 			}
 			if _, has := mm["default_effort"]; has {
-				t.Errorf("dyn-model-b default_effort should be omitted")
+				t.Errorf("/v1/models must not use panel key default_effort, got %v", mm["default_effort"])
 			}
-		case "glm-9.9":
+		case "cn:dyn-model-b":
+			seen["cn:dyn-model-b"] = true
+			// 上游未返回 reasoning → 两个档位字段都省略（客户端按自身默认）
+			if _, has := mm["reasoning_supported_efforts"]; has {
+				t.Errorf("dyn-model-b reasoning_supported_efforts should be omitted, got %v", mm["reasoning_supported_efforts"])
+			}
+			if _, has := mm["reasoning_default_effort"]; has {
+				t.Errorf("dyn-model-b reasoning_default_effort should be omitted, got %v", mm["reasoning_default_effort"])
+			}
+		case "cn:glm-9.9":
+			seen["cn:glm-9.9"] = true
 			if mm["context_length"].(float64) != 262144 {
 				t.Errorf("glm-9.9 context_length=%v want 262144", mm["context_length"])
 			}
@@ -1066,6 +1083,17 @@ func TestModelsDynamic(t *testing.T) {
 				t.Errorf("glm-9.9 max_output_tokens=%v want 32768", mm["max_output_tokens"])
 			}
 		}
+	}
+
+	// 命中完整性：三个预期 id 都必须进入对应 case。缺一即说明 id 形态又变了、
+	// 上面的逐条断言再次空转——这里显式失败，而不是让用例静默 PASS。
+	for _, want := range []string{"cn:dyn-model-a", "cn:dyn-model-b", "cn:glm-9.9"} {
+		if !seen[want] {
+			t.Errorf("case never hit for id %q: per-model assertions would silently pass; got ids %v", want, ids)
+		}
+	}
+	if len(seen) != 3 {
+		t.Errorf("hit %d of 3 expected ids: %v", len(seen), seen)
 	}
 
 	// 第二次调用走缓存（把上游关掉也成功）
